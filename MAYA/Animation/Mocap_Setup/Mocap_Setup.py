@@ -1,20 +1,16 @@
-# -*- coding: utf-8 -*-
-"""OptiTrack motion preparation + HumanIK definition for Maya 2027.
-
-Run this file in Maya's Python Script Editor, or import it and call show_ui().
-Keep MOCAP_def.xml beside this file. No source FBX or XML files are modified.
-"""
 from pathlib import Path
 import json
 import math
+import os
 import re
+import tempfile
 import traceback
 import xml.etree.ElementTree as ET
 
 import maya.cmds as cmds
 import maya.mel as mel
 
-VERSION = '2.0.1'
+VERSION = '2.2.0'
 META_ATTR = 'mocapPrepInfo'
 REQUIRED = {'Hips', 'Spine', 'Head', 'LeftUpLeg', 'LeftLeg', 'LeftFoot',
             'RightUpLeg', 'RightLeg', 'RightFoot', 'LeftArm', 'LeftForeArm',
@@ -38,6 +34,51 @@ def default_template():
     if candidate and candidate.is_file():
         return str(candidate)
     return ''
+
+
+PATH_KEYS = ('mocap_definition', 'character_definition', 'character_controls')
+
+
+def settings_path():
+    """Store paths only in Maya's per-user scripts directory."""
+    return Path(cmds.internalVar(userScriptDir=True)) / 'Mocap_Setup_paths.json'
+
+
+def load_paths():
+    path = settings_path()
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+        if not isinstance(data, dict):
+            raise ValueError('Expected a JSON object')
+        return {key: data[key] for key in PATH_KEYS if isinstance(data.get(key), str)}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        cmds.warning('Could not load XML paths from {}: {}'.format(path, exc))
+        return {}
+
+
+def save_paths(paths):
+    path = settings_path()
+    temp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=str(path.parent),
+                                         prefix='.Mocap_Setup_', delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump({k: paths[k] for k in PATH_KEYS}, stream, indent=2, ensure_ascii=False)
+            stream.write('\n')
+        os.replace(temp, path)
+        return True
+    except OSError as exc:
+        cmds.warning('Could not save XML paths to {}: {}'.format(path, exc))
+        return False
+    finally:
+        if temp and temp.exists():
+            try:
+                temp.unlink()
+            except OSError:
+                pass
 
 
 def read_mapping(path):
@@ -343,6 +384,378 @@ def run_setup(template_path, target=1001, pre_roll=11, source_mode='current',
     return result
 
 
+
+# Character workflow. Only an existing rig with a Custom Rig mapping is supported.
+def _hik(proc, *args):
+    values = [str(a) if isinstance(a, int) else _mel_string(a) for a in args]
+    return mel.eval('{}({});'.format(proc, ', '.join(values)))
+
+
+def _character_tools():
+    _load_hik()
+    for script in ('hikCharacterControlsUtils', 'hikDefinitionUtils', 'hikSkeletonUtils',
+                   'hikInputSourceUtils', 'retargeter', 'hikCustomRigOperations',
+                   'hikCustomRigUI', 'hikBakeOperation'):
+        mel.eval('source "{}.mel";'.format(script))
+    if not cmds.about(batch=True):
+        mel.eval('hikCreateCharacterControlsDockableWindow();')
+
+
+def _xml(path, label):
+    if not path:
+        raise PrepError('Choose a {} XML file.'.format(label))
+    try:
+        return ET.parse(path).getroot()
+    except (OSError, ET.ParseError, ValueError) as exc:
+        raise PrepError('Cannot read {} XML: {}'.format(label, exc)) from exc
+
+
+def _unique_path(node):
+    paths = cmds.ls(node, long=True) or []
+    if len(paths) != 1:
+        raise PrepError('Missing or ambiguous scene node: ' + node)
+    return paths[0]
+
+
+def _bare(node):
+    return _leaf(node).rsplit(':', 1)[-1]
+
+
+def _target_nodes(root, namespace):
+    if not root:
+        raise PrepError('Select the target rig group and click Use Selection.')
+    root = _unique_path(root)
+    if not cmds.objectType(root, isAType='transform'):
+        raise PrepError('Select a rig group, joint or controller.')
+    if namespace:
+        ns = _leaf(root).rpartition(':')[0]
+        if not ns:
+            raise PrepError('No namespace on this selection. Use the top rig group and Hierarchy.')
+        nodes = cmds.ls(ns + ':*', type='transform', long=True) or []
+    else:
+        nodes = cmds.ls(root, dag=True, type='transform', long=True) or []
+    if len(nodes) < 2:
+        raise PrepError('No rig found. Choose the group containing both bones and controls, or use Namespace.')
+    index = {}
+    for node in nodes:
+        index.setdefault(_bare(node), set()).add(node)
+    return root, index
+
+
+def _resolve(index, value, label, prefix=''):
+    name = prefix + _bare(value)
+    found = index.get(name, set())
+    if len(found) == 1:
+        return next(iter(found))
+    reason = 'Ambiguous' if found else 'Missing'
+    raise PrepError('{} {}: {}. Check the selected rig and XML.'.format(reason, label, name))
+
+
+def _read_target(root, definition, controls, namespace=False, prefix=''):
+    root, index = _target_nodes(root, namespace)
+    bones = _xml(definition, 'skeleton definition')
+    rig = _xml(controls, 'Custom Rig mapping')
+    if not bones.findall('./match_list/item'):
+        raise PrepError('Skeleton XML must be a HumanIK Definition with a match_list.')
+    if rig.tag != 'HIKRetargeter' or not rig.findall('MappedRetargeter'):
+        raise PrepError('Controls XML must be a non-empty HumanIK Custom Rig mapping.')
+    mapping = {}
+    for item in bones.findall('./match_list/item'):
+        slot, value = item.get('key', '').strip(), item.get('value', '').strip()
+        if not value:
+            continue
+        if not slot or slot in mapping or _hik('hikGetNodeIdFromName', slot) < 0:
+            raise PrepError('Unknown or duplicate HumanIK slot: ' + slot)
+        mapping[slot] = _resolve(index, value, 'bone for ' + slot, prefix)
+    missing = REQUIRED.difference(mapping)
+    if missing:
+        raise PrepError('Missing skeleton slots: ' + ', '.join(sorted(missing)))
+    if len(set(mapping.values())) != len(mapping):
+        raise PrepError('One target bone is assigned to multiple slots.')
+
+    # Resolve the saved names inside this character only. Never rewrite the files.
+    # Keep the exported offsets, mapping IDs and translation/rotation choices.
+    expected, channels, ids = {}, set(), {}
+    for item in rig.findall('MappedRetargeter'):
+        data = item.attrib
+        body, kind = data.get('body', ''), data.get('type', '')
+        if body not in mapping or kind not in ('R', 'T') or (body, kind) in expected:
+            raise PrepError('Invalid or repeated control mapping: {} {}'.format(body, kind))
+        if data.get('className') not in ('DefaultRetargeter', 'PivotRetargeter'):
+            raise PrepError('Unsupported Custom Rig mapping class on ' + body)
+        mid = data.get('id', '')
+        if not mid.isdecimal() or int(mid) < 1 or ids.setdefault(int(mid), body) != body:
+            raise PrepError('Invalid Custom Rig ID on ' + body)
+        matrix = data.get('matrixSource', '').rsplit('.', 1)[-1]
+        if matrix != body + 'GX':
+            raise PrepError('Unexpected matrix source for ' + body + ': ' + matrix)
+        bone = mapping[body]
+        if _bare(data.get('destSkel', '')) not in (_bare(bone), _bare(bone)[len(prefix):]):
+            raise PrepError('Skeleton and control files disagree on ' + body + '.')
+        ctrl = _resolve(index, data.get('destRig', ''), 'controller for ' + body)
+        if ctrl in mapping.values():
+            raise PrepError('A mapped controller is a definition bone: ' + ctrl)
+        if (ctrl, kind) in channels:
+            raise PrepError('Multiple mappings drive the same channel: ' + ctrl + ' ' + kind)
+        channels.add((ctrl, kind))
+        offsets = tuple(float(data.get('offset' + axis, 0)) for axis in 'XYZ')
+        if not all(math.isfinite(v) for v in offsets):
+            raise PrepError('Non-finite offset for ' + body)
+        data.update(destRig=ctrl, destSkel=bone, matrixSource=matrix, name=matrix + kind)
+        expected[body, kind] = (ctrl, bone, offsets)
+    label = _leaf(root).rpartition(':')[0] or _bare(root)
+    label = re.sub('[^A-Za-z0-9_]', '_', label).strip('_') or 'Character'
+    if label[0].isdigit():
+        label = 'Character_' + label
+    return dict(root=root, mapping=mapping, character_name=label + '_HIK', rig=rig,
+                expected=expected, nodes=list(mapping.values()))
+
+
+def _find_character(info):
+    names = _existing_characters(info)
+    if not names:
+        return None
+    if len(names) != 1:
+        raise PrepError('Target bones belong to multiple HumanIK definitions: ' + ', '.join(names))
+    name = names[0]
+    if not cmds.getAttr(name + '.InputCharacterizationLock'):
+        raise PrepError('Existing HumanIK definition is unlocked: ' + name)
+    for slot, bone in info['mapping'].items():
+        found = _hik('hikGetSkNode', name, _hik('hikGetNodeIdFromName', slot))
+        if not found or _unique_path(found) != bone:
+            raise PrepError('Existing definition differs at {}. Check the target and skeleton XML.'.format(slot))
+    if _hik('hikHasControlRig', name):
+        raise PrepError('This character already has a standard Control Rig. A Custom Rig is required.')
+    return name
+
+
+def _connected(plug):
+    found = cmds.listConnections(plug, source=True, destination=False) or []
+    if len(found) != 1:
+        raise PrepError('Broken Custom Rig connection: ' + plug)
+    return _unique_path(found[0])
+
+
+def _verify_rig(name, info):
+    rig = _hik('RetargeterGetName', name)
+    if not rig:
+        return None
+    mapped = cmds.listConnections(rig + '.mappings', source=True, destination=False) or []
+    expected = info['expected']
+    if len(mapped) != len(expected):
+        raise PrepError('Existing Custom Rig mapping count differs from the supplied XML.')
+    seen = set()
+    state = _hik('hikGetStateToGlobalSk', name, 0)
+    if not state or _connected(rig + '.source') != state:
+        raise PrepError('The Custom Rig is missing its HumanIK state connection.')
+    for node in mapped:
+        body = cmds.getAttr(node + '.bodyPart')
+        kind = 'TR'[cmds.getAttr(node + '.type')]
+        key = (body, kind)
+        if key not in expected or key in seen:
+            raise PrepError('Unexpected Custom Rig mapping: {} {}'.format(*key))
+        seen.add(key)
+        ctrl, bone, offsets = expected[key]
+        if (_connected(node + '.destinationRig') != ctrl or
+                _connected(node + '.destinationSkeleton') != bone or
+                not cmds.isConnected(state + '.' + body + 'GX', node + '.matrixSource') or
+                any(not math.isclose(a, b, abs_tol=1e-5, rel_tol=1e-6)
+                    for a, b in zip(offsets, cmds.getAttr(node + '.offset')[0]))):
+            raise PrepError('Existing mapping or offset differs for {} {}. No mapping was replaced.'.format(*key))
+    return rig
+
+
+def _assign_controls(name, info):
+    from maya.app.hik.retargeter import HIKRetargeter
+    # Use Maya's own XML reader and graph builder after adapting instance names.
+    xml = info['rig']
+    xml.set('dest', name)
+    bridge = HIKRetargeter()
+    if not bridge.fromXML(xml, name):
+        raise PrepError('Maya refused the Custom Rig mapping.')
+    graph = bridge.toGraph()
+    del bridge
+    if not graph or _verify_rig(name, info) != graph:
+        raise PrepError('Maya did not create the requested Custom Rig.')
+    if not cmds.about(batch=True):
+        _hik('hikUpdateCharacterList')
+        _hik('hikUpdateCustomRigUI')
+        _hik('hikUpdateSourceList')
+    return graph
+
+
+def _plugs(info):
+    return [ctrl + ('.rotate' if kind == 'R' else '.translate')
+            for (_, kind), (ctrl, _, _) in info['expected'].items()]
+
+
+def _check_channels(info):
+    keyed = {}
+    for compound in _plugs(info):
+        for axis in 'XYZ':
+            plug = compound + axis
+            if cmds.getAttr(plug, lock=True):
+                raise PrepError('Locked controller channel: ' + plug)
+            incoming = cmds.listConnections(plug, s=True, d=False, plugs=True,
+                                            skipConversionNodes=False) or []
+            if not incoming:
+                continue
+            curve = incoming[0].split('.')[0]
+            if (len(incoming) != 1 or cmds.nodeType(curve) not in ('animCurveTA', 'animCurveTL')
+                    or cmds.referenceQuery(curve, isNodeReferenced=True)
+                    or cmds.lockNode(curve, query=True, lock=True)[0]
+                    or len(cmds.listConnections(incoming[0], s=False, d=True, plugs=True) or []) != 1
+                    or any(cmds.nodeType(n) != 'time' for n in
+                           cmds.listConnections(curve + '.input', s=True, d=False) or [])):
+                raise PrepError('Controller has a driver, layer or shared curve: ' + plug)
+            keyed[plug] = incoming[0]
+    return keyed
+
+
+def _source_check(source, info, target):
+    if not source or source not in (cmds.ls(type='HIKCharacterNode') or []):
+        raise PrepError('Choose a mocap source from the scene. Refresh after importing it.')
+    if source == target:
+        raise PrepError('The mocap source and the target must be different.')
+    if not cmds.getAttr(source + '.InputCharacterizationLock') or not _hik('hikValidateSkeleton', source):
+        raise PrepError('The mocap source must have a valid, locked HumanIK definition.')
+    hips = _hik('hikGetSkNode', source, 1)
+    if not hips:
+        raise PrepError('Missing source hips.')
+    if _unique_path(hips) in info['nodes']:
+        raise PrepError('Mocap source and target share bones.')
+
+
+def _bake_custom(name, rig, source, info, frames, keyed):
+    # Maya's custom rig cleanup can delete old pairBlend curves, including
+    # out-of-range keys. Park direct curves and merge only baked samples back.
+    for plug, old in keyed.items():
+        cmds.disconnectAttr(old, plug)
+    cmds.currentTime(frames[0], update=True)
+    _hik('hikSetCharacterInput', name, source)
+    if not _hik('RetargeterIsConnected', rig) or _hik('hikGetCharacterInputString', name) != source:
+        raise PrepError('HumanIK could not connect the selected mocap source.')
+    plugs = _plugs(info)
+    axes = [p + a for p in plugs for a in 'XYZ']
+    for plug in axes:
+        if not cmds.connectionInfo(plug, isDestination=True):
+            raise PrepError('HumanIK did not drive ' + plug)
+    _hik('hikBakeCharacterPre', name)
+    count = cmds.bakeResults(plugs, animation='objects', time=frames, simulation=True,
+                             sampleBy=1, oversamplingRate=1, shape=False, hierarchy='none',
+                             disableImplicitControl=True, preserveOutsideKeys=True,
+                             sparseAnimCurveBake=False, minimizeRotation=True)
+    _hik('hikBakeCharacterPost', name)
+    if not count or _hik('RetargeterIsConnected', rig):
+        raise PrepError('Custom Rig bake did not finish.')
+    for plug, old in keyed.items():
+        new = cmds.listConnections(plug, source=True, destination=False, plugs=True) or []
+        if len(new) != 1 or cmds.nodeType(new[0].split('.')[0]) not in ('animCurveTA', 'animCurveTL'):
+            raise PrepError('No baked curve for ' + plug)
+        temp = new[0].split('.')[0]
+        if not cmds.copyKey(temp, time=frames, clipboard='api', animation='objects'):
+            raise PrepError('Cannot transfer baked keys for ' + plug)
+        cmds.disconnectAttr(new[0], plug)
+        cmds.connectAttr(old, plug)
+        if not cmds.pasteKey(old.split('.')[0], time=frames, option='replace',
+                             clipboard='api', animation='objects'):
+            raise PrepError('Cannot restore animation outside the bake range for ' + plug)
+        cmds.delete(temp)
+    for plug in axes:
+        times = cmds.keyframe(plug, q=True, time=frames, timeChange=True) or []
+        if (len(times) < int(frames[1] - frames[0]) + 1 or
+                not math.isclose(times[0], frames[0], abs_tol=0.001) or
+                not math.isclose(times[-1], frames[1], abs_tol=0.001)):
+            raise PrepError('Incomplete bake on ' + plug)
+    return len(axes)
+
+def run_character(root, definition, controls, source=None, step='all', namespace=False,
+                  prefix='', frames=None, replace_keys=False):
+    """Use both XMLs for each step. 'all' resumes verified setup, then bakes.
+    The current target pose is the stance. Frames default to the playback range.
+    """
+    if step not in ('check', 'skeleton', 'controls', 'bake', 'all'):
+        raise PrepError('Unknown Character action.')
+    if not cmds.undoInfo(q=True, state=True):
+        raise PrepError('Enable Undo before setting up a character.')
+    if cmds.about(batch=True) and step != 'check':
+        raise PrepError('Open Maya to run HumanIK setup and baking.')
+    selection = cmds.ls(selection=True, long=True) or []
+    time = cmds.currentTime(q=True)
+    auto = cmds.autoKeyframe(q=True, state=True)
+    _character_tools()
+    info = _read_target(root, definition, controls, namespace, prefix)
+    name = _find_character(info)
+    rig = _verify_rig(name, info) if name else None
+    baking = step in ('all', 'bake')
+    if rig and _hik('RetargeterIsConnected', rig):
+        raise PrepError('Set the target HumanIK Source to None before running this tool.')
+    keyed = _check_channels(info)
+    report = dict(info=info, character=name, rig=rig, channels=0, existing_keys=len(keyed),
+                  frames=None, hik_status=None)
+    if step == 'check':
+        if source:
+            _source_check(source, info, name)
+        return report
+    if step in ('controls', 'bake') and not name:
+        raise PrepError('Define the target skeleton first.')
+    if step == 'bake' and not rig:
+        raise PrepError('Assign the Custom Rig controllers first.')
+    if baking:
+        _source_check(source, info, name)
+        if frames is None:
+            frames = (cmds.playbackOptions(q=True, minTime=True), cmds.playbackOptions(q=True, maxTime=True))
+        start, end = map(float, frames)
+        if not all(math.isfinite(v) for v in (start, end)) or end < start:
+            raise PrepError('Invalid bake range.')
+        if not math.isclose(end - start, round(end - start), abs_tol=1e-6):
+            raise PrepError('Use a whole number of frames for the bake interval.')
+        report['frames'] = (start, end)
+        if keyed and not replace_keys:
+            raise PrepError('{} mapped channels already have keys. Enable Replace Keys in Range to bake.'.format(len(keyed)))
+    if (step == 'skeleton' and name) or (step == 'controls' and rig):
+        return report
+    if name and not rig and cmds.referenceQuery(name, isNodeReferenced=True):
+        raise PrepError('Set up Custom Rig mapping in the source rig file for this referenced HIK definition.')
+
+    chunk = 'Mocap Setup - Character ' + step
+    previous = _hik('hikGetCurrentCharacter') or ''
+    failed = True
+    cmds.undoInfo(openChunk=True, chunkName=chunk)
+    try:
+        cmds.autoKeyframe(state=False)
+        if not name:
+            name, report['hik_status'] = _create_hik(info)
+            if _find_character(info) != name:
+                raise PrepError('Could not verify the newly assigned skeleton.')
+        _hik('hikSetCurrentCharacter', name)
+        if step in ('controls', 'all') and not rig:
+            rig = _assign_controls(name, info)
+        if baking:
+            report['channels'] = _bake_custom(name, rig, source, info, report['frames'], keyed)
+        report.update(character=name, rig=rig)
+        failed = False
+    finally:
+        try:
+            cmds.currentTime(time, update=True)
+            if selection:
+                cmds.select(selection, replace=True, noExpand=True)
+            else:
+                cmds.select(clear=True)
+        finally:
+            cmds.autoKeyframe(state=auto)
+            cmds.undoInfo(closeChunk=True)
+        if failed:
+            if cmds.undoInfo(q=True, undoName=True) == chunk:
+                cmds.undo()
+            else:
+                cmds.warning('Could not verify the undo chunk. Review the scene before saving.')
+            cmds.currentTime(time, update=True)
+            if previous and cmds.objExists(previous):
+                _hik('hikSetCurrentCharacter', previous)
+    return report
+
+
 def show_ui():
     """Open the Maya 2027 (PySide6) tool window."""
     global _DIALOG
@@ -355,13 +768,15 @@ def show_ui():
             super().__init__(parent)
             self.setObjectName('OptiTrackMotionPrepUI')
             self.setWindowTitle('OptiTrack · Mocap Setup')
-            self.setMinimumWidth(520)
+            self.setMinimumWidth(560)
             self.setWindowFlag(QtCore.Qt.WindowType.WindowContextHelpButtonHint, False)
-            layout = QtWidgets.QVBoxLayout(self)
+            outer = QtWidgets.QVBoxLayout(self)
+            self.tabs = QtWidgets.QTabWidget()
+            outer.addWidget(self.tabs, 1)
+            mocap = QtWidgets.QWidget()
+            self.tabs.addTab(mocap, 'Mocap')
+            layout = QtWidgets.QVBoxLayout(mocap)
             layout.setSpacing(12)
-            title = QtWidgets.QLabel('Mocap Setup')
-            title.setStyleSheet('font-size: 20px; font-weight: 600;')
-            layout.addWidget(title)
             file_row = QtWidgets.QHBoxLayout()
             self.xml = QtWidgets.QLineEdit(default_template())
             self.xml.setPlaceholderText('MOCAP_def.xml')
@@ -419,18 +834,264 @@ def show_ui():
             self.log.setReadOnly(True)
             self.log.setMinimumHeight(120)
             layout.addWidget(self.log)
+            self.build_character()
+            self.path_fields = dict(zip(PATH_KEYS, (self.xml, self.bones_xml, self.ctrl_xml)))
+            saved = load_paths()
+            for key, field in self.path_fields.items():
+                if key in saved:
+                    field.setText(saved[key])
+                field.setCursorPosition(len(field.text()))
+                field.editingFinished.connect(self.remember_paths)
+            self.saved_paths = self.current_paths()
+            self.check_paths()
             open_hik = QtWidgets.QPushButton('Open HumanIK')
             open_hik.clicked.connect(self.open_hik)
-            layout.addWidget(open_hik)
+            outer.addWidget(open_hik)
+            for button in self.findChildren(QtWidgets.QPushButton):
+                button.setAutoDefault(False)
             self.preset.currentIndexChanged.connect(self.set_preset)
             self.target.valueChanged.connect(self.update_preview)
             self.pre_roll.valueChanged.connect(self.update_preview)
             self.update_preview()
 
-        def browse(self):
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Select Definition', self.xml.text(), 'HumanIK XML (*.xml)')
+        def current_paths(self):
+            return {key: field.text().strip() for key, field in self.path_fields.items()}
+
+        def check_paths(self):
+            for field in self.path_fields.values():
+                value = field.text().strip()
+                try:
+                    missing = bool(value) and not Path(value).is_file()
+                except (OSError, ValueError):
+                    missing = True
+                field.setToolTip(('File not found: ' if missing else '') + value)
+                field.setStyleSheet('QLineEdit { border: 1px solid #cd9045; }' if missing else '')
+
+        def remember_paths(self, *_):
+            paths = self.current_paths()
+            self.check_paths()
+            if paths != self.saved_paths and save_paths(paths):
+                self.saved_paths = paths
+
+        def closeEvent(self, event):
+            self.remember_paths()
+            super().closeEvent(event)
+
+        def build_character(self):
+            page = QtWidgets.QWidget()
+            self.tabs.addTab(page, 'Character')
+            layout = QtWidgets.QVBoxLayout(page)
+            layout.setSpacing(9)
+            group = QtWidgets.QGroupBox('Target Rig')
+            form = QtWidgets.QFormLayout(group)
+            form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            self.rig_root = QtWidgets.QLineEdit()
+            self.rig_root.setReadOnly(True)
+            self.rig_root.setPlaceholderText('Top group containing skeleton and controls')
+            pick = QtWidgets.QPushButton('Use Selection')
+            pick.clicked.connect(self.pick_target)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(self.rig_root, 1)
+            row.addWidget(pick)
+            form.addRow('Character', row)
+            self.scope = QtWidgets.QComboBox()
+            self.scope.addItems(['Hierarchy', 'Namespace'])
+            self.scope.setToolTip('Hierarchy searches within the selected group. Namespace uses the selected node’s namespace.')
+            self.prefix = QtWidgets.QLineEdit()
+            self.prefix.setPlaceholderText('Optional, e.g. Hero_')
+            self.prefix.setToolTip('Only fill this in if the skeleton XML omits a joint prefix.')
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(self.scope, 1)
+            row.addWidget(QtWidgets.QLabel('Bone Prefix'))
+            row.addWidget(self.prefix, 1)
+            form.addRow('Search In', row)
+            self.bones_xml = QtWidgets.QLineEdit()
+            self.ctrl_xml = QtWidgets.QLineEdit()
+            for field, label, hint in (
+                    (self.bones_xml, 'Skeleton XML', 'HumanIK Definition'),
+                    (self.ctrl_xml, 'Controls XML', 'HumanIK Custom Rig Mapping')):
+                field.setPlaceholderText(hint + ' (required)')
+                button = QtWidgets.QPushButton('Browse…')
+                button.clicked.connect(lambda checked=False, f=field, h=hint: self.pick_xml(f, h))
+                row = QtWidgets.QHBoxLayout()
+                row.addWidget(field, 1)
+                row.addWidget(button)
+                form.addRow(label, row)
+            layout.addWidget(group)
+            group = QtWidgets.QGroupBox('Retarget && Bake')
+            form = QtWidgets.QFormLayout(group)
+            form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            self.mocap_source = QtWidgets.QComboBox()
+            self.mocap_source.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            refresh = QtWidgets.QPushButton('Refresh')
+            refresh.clicked.connect(self.refresh_sources)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(self.mocap_source, 1)
+            row.addWidget(refresh)
+            form.addRow('Mocap Source', row)
+            row = QtWidgets.QHBoxLayout()
+            self.range_mode = QtWidgets.QComboBox()
+            self.range_mode.addItems(['Playback', 'Mocap Range', 'Custom'])
+            self.range_mode.setToolTip('Mocap Range uses the prepared motion start and end, excluding the zero pose.')
+            row.addWidget(self.range_mode)
+            self.first, self.last = QtWidgets.QDoubleSpinBox(), QtWidgets.QDoubleSpinBox()
+            for spin, label in ((self.first, 'Start'), (self.last, 'End')):
+                spin.setRange(-10000000, 10000000)
+                spin.setDecimals(3)
+                spin.setEnabled(False)
+                row.addWidget(QtWidgets.QLabel(label))
+                row.addWidget(spin, 1)
+            form.addRow('Bake Range', row)
+            self.replace_keys = QtWidgets.QCheckBox('Replace Keys in Range')
+            self.replace_keys.setToolTip('Allow baking onto mapped channels with existing animation. Keys outside the range are kept.')
+            form.addRow('', self.replace_keys)
+            layout.addWidget(group)
+            self.range_mode.currentIndexChanged.connect(self.update_frames)
+            self.mocap_source.currentIndexChanged.connect(self.update_frames)
+            self.tabs.currentChanged.connect(self.tab_changed)
+            run = QtWidgets.QPushButton('Define Skeleton + Assign Controls + Bake')
+            run.setMinimumHeight(38)
+            run.setStyleSheet(self.combined.styleSheet())
+            run.clicked.connect(lambda: self.character_action('all'))
+            layout.addWidget(run)
+            buttons = QtWidgets.QHBoxLayout()
+            for label, step in (('Check Rig', 'check'), ('1. Define Skeleton', 'skeleton'),
+                                ('2. Assign Controls', 'controls'), ('3. Bake', 'bake')):
+                button = QtWidgets.QPushButton(label)
+                button.clicked.connect(lambda checked=False, s=step: self.character_action(s))
+                buttons.addWidget(button)
+            layout.addLayout(buttons)
+            self.char_log = QtWidgets.QPlainTextEdit()
+            self.char_log.setReadOnly(True)
+            self.char_log.setMinimumHeight(96)
+            self.char_log.setPlainText('Put the target in T-pose at the current frame before defining it.\n'
+                                       'Select the rig group, load both XMLs and choose a mocap source.')
+            layout.addWidget(self.char_log, 1)
+
+        def pick_xml(self, field, title):
+            start = field.text() or self.bones_xml.text() or self.ctrl_xml.text()
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, title, start, 'HumanIK XML (*.xml)')
             if path:
-                self.xml.setText(path)
+                field.setText(path)
+                self.remember_paths()
+
+        def pick_target(self):
+            selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
+            if len(selected) != 1 or not cmds.objectType(selected[0], isAType='transform'):
+                self.char_log.setPlainText('Select one rig group or a node in the character namespace.')
+                return
+            self.rig_root.setText(selected[0])
+            self.rig_root.setToolTip(selected[0])
+            self.rig_uuid = cmds.ls(selected[0], uuid=True)[0]
+            self.replace_keys.setChecked(False)
+            self.refresh_sources()
+            self.char_log.setPlainText('Target: ' + selected[0] + '\nUse Check Rig to verify both XML files.')
+
+        def tab_changed(self, index):
+            if index == 1:
+                self.refresh_sources()
+
+        def refresh_sources(self, *_):
+            old = self.mocap_source.currentData()
+            try:
+                if not cmds.pluginInfo('mayaHIK', q=True, loaded=True):
+                    _load_hik()
+                names = sorted(n for n in (cmds.ls(type='HIKCharacterNode') or [])
+                               if cmds.getAttr(n + '.InputCharacterizationLock'))
+                self.mocap_source.blockSignals(True)
+                self.mocap_source.clear()
+                self.mocap_source.addItem('Select a locked HumanIK character…', None)
+                for name in names:
+                    self.mocap_source.addItem(name, name)
+                if old in names:
+                    self.mocap_source.setCurrentIndex(names.index(old) + 1)
+                elif len(names) == 1 and old is None:
+                    self.mocap_source.setCurrentIndex(1)
+            except Exception as exc:
+                self.char_log.setPlainText(str(exc))
+            finally:
+                self.mocap_source.blockSignals(False)
+                self.update_frames()
+
+        def read_frames(self):
+            mode = self.range_mode.currentIndex()
+            if mode == 2:
+                return self.first.value(), self.last.value()
+            if mode == 0:
+                return cmds.playbackOptions(q=True, minTime=True), cmds.playbackOptions(q=True, maxTime=True)
+            source = self.mocap_source.currentData()
+            if source and cmds.objExists(source):
+                hips = cmds.listConnections(source + '.Hips', s=True, d=False) or []
+                node = _unique_path(hips[0]) if hips else ''
+                while node:
+                    meta = _metadata(node)
+                    if meta and 'start' in meta and 'end' in meta:
+                        if meta.get('time_unit') != cmds.currentUnit(q=True, time=True):
+                            raise PrepError('Scene and mocap frame rates differ. Check the imported motion.')
+                        return meta['start'], meta['end']
+                    node = node.rpartition('|')[0]
+            raise PrepError('No prepared range on this source. Choose Playback or Custom.')
+
+        def update_frames(self, *_):
+            custom = self.range_mode.currentIndex() == 2
+            for spin in (self.first, self.last):
+                spin.setEnabled(custom)
+                spin.setSpecialValueText('')
+            if not custom:
+                try:
+                    start, end = self.read_frames()
+                    self.first.setValue(start)
+                    self.last.setValue(end)
+                except Exception as exc:
+                    for spin in (self.first, self.last):
+                        spin.setSpecialValueText('—')
+                        spin.setValue(spin.minimum())
+                    self.char_log.setPlainText(str(exc))
+            elif self.first.value() == self.first.minimum():
+                self.first.setValue(cmds.playbackOptions(q=True, minTime=True))
+                self.last.setValue(cmds.playbackOptions(q=True, maxTime=True))
+
+        def character_action(self, step):
+            try:
+                self.remember_paths()
+                root = self.rig_root.text()
+                if not root or (cmds.ls(root, uuid=True) or []) != [self.rig_uuid]:
+                    raise PrepError('Select the target rig in this scene and click Use Selection.')
+                baking = step in ('all', 'bake')
+                source = self.mocap_source.currentData()
+                if baking:
+                    self.update_frames()
+                result = run_character(root, self.bones_xml.text().strip(), self.ctrl_xml.text().strip(),
+                                       source if baking else None, step, self.scope.currentIndex() == 1,
+                                       self.prefix.text().strip(), self.read_frames() if baking else None,
+                                       self.replace_keys.isChecked())
+                info = result['info']
+                mapped = info['expected']
+                count = len({v[0] for v in mapped.values()})
+                rows = ['Bones: {}  |  Controllers: {}  |  Mappings: {}'.format(len(info['mapping']), count, len(mapped)),
+                        'HumanIK: {}  |  Custom Rig: {}'.format(result['character'] or 'Not defined',
+                                                               result['rig'] or 'Not assigned')]
+                if result['hik_status'] in (2, 4):
+                    rows.append('Pose warnings: check yellow markers in HumanIK Definition.')
+                if step == 'check':
+                    rows.insert(0, 'Both XML files match the target. {} channels already keyed.'.format(result['existing_keys']))
+                    rows.extend('{} → {}'.format(k, _leaf(v)) for k, v in info['mapping'].items())
+                    rows.extend('{} {} → {}'.format(k[0], k[1], _leaf(v[0])) for k, v in mapped.items())
+                elif baking:
+                    rows.insert(0, 'Baked {} channels from {}  |  {:g}–{:g}'.format(
+                        result['channels'], source, *result['frames']))
+                    self.replace_keys.setChecked(False)
+                else:
+                    rows.insert(0, 'Skeleton verified and locked.' if step == 'skeleton' else 'Custom Rig assigned and verified.')
+                self.char_log.setPlainText('\n'.join(rows))
+            except Exception as exc:
+                self.char_log.setPlainText('Failed: ' + str(exc))
+                cmds.warning(str(exc))
+                if not isinstance(exc, PrepError):
+                    traceback.print_exc()
+
+        def browse(self):
+            self.pick_xml(self.xml, 'Mocap Definition')
 
         def set_preset(self, index):
             self.target.setEnabled(index == 3)
@@ -444,6 +1105,7 @@ def show_ui():
 
         def inspect(self):
             try:
+                self.remember_paths()
                 info = inspect_selection(self.xml.text().strip())
                 self.identity.setText('Prefix: {}{}\nRoot: {}'.format(info['namespace'], info['prefix'] or '(none)', info['root']))
                 rows = ['Ready: {} nodes, {} HumanIK slots.'.format(len(info['nodes']), len(info['mapping'])),
@@ -456,6 +1118,7 @@ def show_ui():
 
         def execute(self, prepare, characterize):
             try:
+                self.remember_paths()
                 result = run_setup(self.xml.text().strip(), self.target.value(), self.pre_roll.value(),
                                    'current' if self.source.currentIndex() == 0 else 'first', prepare, characterize)
                 self.identity.setText('Root: ' + result['info']['root'])
@@ -479,7 +1142,7 @@ def show_ui():
                 _load_hik()
                 mel.eval('HIKCharacterControlsTool;')
             except Exception as exc:
-                self.log.setPlainText(str(exc))
+                (self.char_log if self.tabs.currentIndex() else self.log).setPlainText(str(exc))
 
     if _DIALOG is not None:
         try:
