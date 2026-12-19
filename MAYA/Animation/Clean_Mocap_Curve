@@ -1,0 +1,599 @@
+import math
+import time
+from array import array
+from bisect import bisect_left
+from collections import Counter
+from collections import namedtuple
+
+from maya import cmds
+from maya.api import OpenMaya as om
+from maya.api import OpenMayaAnim as oma
+
+# ----------------------------- Settings ---------------------------------
+ROTATION_DEG = 0.10       # local, per axis, in degrees
+TRANSLATION_MM = 0.50     # local, per axis, in millimeters
+UNITLESS = 0.001          # scale and continuous custom attributes
+INCLUDE_CUSTOM = True     # False processes translate / rotate / scale only
+LAYER_NAME = "Mocap_Simplified"
+# -------------------------------------------------------------------------
+
+_F = oma.MFnAnimCurve
+_SEC = om.MTime.kSeconds
+_TRS = {a + x for a in ("translate", "rotate", "scale") for x in "XYZ"}
+_TYPES = {"doubleAngle": "animCurveTA", "floatAngle": "animCurveTA",
+          "doubleLinear": "animCurveTL", "floatLinear": "animCurveTL",
+          "double": "animCurveTU", "float": "animCurveTU"}
+_TAG = "mocapSimplifyOutput"
+_CHUNK = "Mocap Simplify"
+_Segment = namedtuple("_Segment", "i j left right")
+_Plan = namedtuple("_Plan", "plug kind times values sub knots slopes pre post "
+                  "breaks weighted steps")
+_FIXED = int(_F.kTangentFixed)
+_STEP = (_F.kTangentStep, _F.kTangentStepNext)
+
+
+class _Skip(Exception):
+    pass
+
+
+def _tolerances():
+    result = {"animCurveTA": math.radians(ROTATION_DEG),
+              "animCurveTL": TRANSLATION_MM * 0.1, "animCurveTU": UNITLESS}
+    if not all(math.isfinite(v) and v > 0 for v in result.values()):
+        raise ValueError("Tolerances must be positive and finite.")
+    return result
+
+
+def _cubic_peak(f0, f25, f75, f1):
+    """Maximum absolute difference of two cubics on one source interval.
+
+    Reconstruct the difference from four distinct samples. Test both endpoints
+    and all stationary points, including extrema between the sample times.
+    """
+    l = (f25 - 0.75*f0 - 0.25*f1) * (16.0 / 3.0)
+    r = (f75 - 0.25*f0 - 0.75*f1) * (16.0 / 3.0)
+    a = 2.0*(l - r)
+    b = -a - (1.5*l - 0.5*r)
+    c = f1 - f0 + 1.5*l - 0.5*r
+    best = max(abs(f0), abs(f1), abs(f25), abs(f75))
+    # 3*a*u*u + 2*b*u + c = 0. Use a stable quadratic formula.
+    disc = b*b - 3.0*a*c
+    if disc >= 0.0:
+        q = -b - math.copysign(math.sqrt(disc), b)
+        if a:
+            u = q / (3.0*a)
+            if 0.0 < u < 1.0:
+                best = max(best, abs(f0 + u*(c + u*(b + u*a))))
+        if q:
+            u = c / q
+            if 0.0 < u < 1.0:
+                best = max(best, abs(f0 + u*(c + u*(b + u*a))))
+    return best
+
+
+def _landmarks(y, sub, count, tolerance):
+    """Keep significant reversals without pinning every tiny wobble."""
+    result = {0, count-1}
+    high = low = 0
+    direction = 0
+    threshold = tolerance * 2.5
+    for i in range(1, count):
+        v = y[i*sub]
+        if v > y[high*sub]:
+            high = i
+        if v < y[low*sub]:
+            low = i
+        if direction >= 0 and y[high*sub] - v >= threshold:
+            if direction > 0:
+                result.add(high)
+            direction = -1
+            low = i
+        elif direction <= 0 and v - y[low*sub] >= threshold:
+            if direction < 0:
+                result.add(low)
+            direction = 1
+            high = i
+    return result
+
+
+def _grid(times, sub):
+    """Sample in seconds. Never move the playhead or round subframe keys."""
+    grid = array("d")
+    for i in range(len(times)-1):
+        start = times[i]
+        d = (times[i+1] - start) / sub
+        grid.extend(start + k*d for k in range(sub))
+    grid.append(times[-1])
+    return grid
+
+
+class _Fit:
+    """Adaptive cubic Hermite reduction with source-time knots only."""
+    def __init__(self, times, values, sub, tolerance, pinned, direct):
+        self.t, self.y, self.s = times, values, sub
+        self.x = _grid(times, sub)
+        self.limit = tolerance*(0.99 if sub == 4 else 0.93)
+        self.pinned = set(pinned)
+        self.anchors = _landmarks(values, sub, len(times), tolerance) | self.pinned
+        # Keep both ends of true holds (e.g. a planted foot) at their original
+        # times. A fitted approach must not bleed into the flat section.
+        run_start = 0
+        for i in range(1, len(times)+1):
+            if i == len(times) or values[i*sub] != values[run_start*sub]:
+                if i-run_start >= 3:
+                    self.anchors.update((run_start, i-1))
+                run_start = i
+        self.direct = direct
+        self.slopes = []
+        # Local one-sided derivatives from four samples are exact for cubics.
+        # For weighted curves / composites these are only starting estimates.
+        for i in range(len(times)-1):
+            k, z = i*sub, (i+1)*sub
+            h = 6.0*(times[i+1]-times[i])/sub
+            l = (18*(values[k+1]-values[k]) - 9*(values[k+2]-values[k])
+                 + 2*(values[k+3]-values[k])) / h
+            r = (18*(values[z]-values[z-1]) - 9*(values[z]-values[z-2])
+                 + 2*(values[z]-values[z-3])) / h
+            self.slopes.append((l, r))
+
+    def _error(self, seg, stop=False):
+        i, j, left, right = seg
+        sub, x, y = self.s, self.x, self.y
+        first = i*sub
+        start = x[first]
+        duration = x[j*sub] - start
+        base = y[first]
+        delta = y[j*sub] - base
+        c = left*duration
+        b = 3*delta - 2*c - right*duration
+        a = -2*delta + c + right*duration
+        worst, where = 0.0, first
+        for k in range(first+1, j*sub):
+            u = (x[k]-start)/duration
+            diff = (base - y[k]) + u*(c + u*(b + u*a))
+            if abs(diff) > worst:
+                worst, where = abs(diff), k
+                if stop and worst > self.limit:
+                    return worst, where
+        # A quarter-frame test alone can miss a narrow overshoot. For ordinary
+        # Maya animation curves each interval of the difference is cubic.
+        if sub == 4 and worst <= self.limit:
+            d0 = 0.0
+            for k in range(first, j*sub, 4):
+                u = (x[k+1]-start)/duration
+                d1 = (base-y[k+1]) + u*(c + u*(b + u*a))
+                u = (x[k+3]-start)/duration
+                d3 = (base-y[k+3]) + u*(c + u*(b + u*a))
+                u = (x[k+4]-start)/duration
+                d4 = (base-y[k+4]) + u*(c + u*(b + u*a))
+                peak = _cubic_peak(d0, d1, d3, d4)
+                if peak > worst:
+                    worst, where = peak, k+2
+                    if stop and worst > self.limit:
+                        break
+                d0 = d4
+        return worst, where
+
+    def _least_squares(self, i, j):
+        # Endpoints stay exactly on the source. Only the two slopes are free.
+        x, y, sub = self.x, self.y, self.s
+        p, q = i*sub, j*sub
+        span, delta = x[q]-x[p], y[q]-y[p]
+        aa = ab = bb = ay = by = 0.0
+        for k in range(p+1, q):
+            u = (x[k]-x[p])/span
+            a, b = u*(1.0-u)**2, (u-1.0)*u*u
+            d = (y[k]-y[p]) - delta*u*u*(3.0-2.0*u)
+            aa += a*a
+            ab += a*b
+            bb += b*b
+            ay += a*d
+            by += b*d
+        det = aa*bb-ab*ab
+        if det <= 1.e-25:
+            return _Segment(i, j, delta/span, delta/span)
+        return _Segment(i, j, (ay*bb-by*ab)/(det*span),
+                        (by*aa-ay*ab)/(det*span))
+
+    def _try(self, i, j, merging=False):
+        direct = _Segment(i, j, self.slopes[i][0], self.slopes[j-1][1])
+        if j == i+1 and self.direct:
+            return direct, None
+        err, where = self._error(direct, merging)
+        if err <= self.limit:
+            return direct, None
+        fit = self._least_squares(i, j)
+        fit_err, pos = self._error(fit, merging)
+        if fit_err <= self.limit:
+            return fit, None
+        if j == i+1:
+            raise _Skip("layer blend exceeds tolerance between adjacent keys")
+        if fit_err < err:
+            where = pos
+        cut = (where + self.s//2)//self.s
+        return None, max(i+1, min(j-1, cut))
+
+    def reduce(self):
+        # Iterative splitting also handles long and highly irregular clips.
+        anchors = sorted(self.anchors)
+        pending = list(zip(anchors[:-1], anchors[1:]))[::-1]
+        spans = []
+        while pending:
+            i, j = pending.pop()
+            seg, split = self._try(i, j)
+            if split is not None:
+                pending.extend(((split, j), (i, split)))
+                continue
+            # Remove unnecessary split points only after rechecking the merge.
+            while spans and seg.i not in self.anchors:
+                merged, _ = self._try(spans[-1].i, seg.j, True)
+                if merged is None:
+                    break
+                spans.pop()
+                seg = merged
+            spans.append(seg)
+        # Prefer continuous, paired handles. Leave a break if smoothing would
+        # blunt a contact or force extra keys. Single-frame source spans are
+        # copied with their exact handles during output.
+        for k in range(1, len(spans)):
+            a, b = spans[k-1], spans[k]
+            if (self.direct and (a.j == a.i+1 or b.j == b.i+1)) or a.j in self.pinned:
+                continue
+            d1, d2 = self.t[a.j]-self.t[a.i], self.t[b.j]-self.t[b.i]
+            slope = ((a.right*d1 + b.left*d2)/(d1+d2)
+                     if a.right*b.left > 0 else 0.0)
+            left, right = a._replace(right=slope), b._replace(left=slope)
+            if (self._error(left, True)[0] <= self.limit and
+                    self._error(right, True)[0] <= self.limit):
+                spans[k-1], spans[k] = left, right
+        return spans
+
+def _curve(name):
+    sl = om.MSelectionList()
+    sl.add(name)
+    return _F(sl.getDependNode(0))
+
+
+def _plug(name):
+    sl = om.MSelectionList()
+    sl.add(name)
+    return sl.getPlug(0)
+
+
+def _incoming(plug):
+    return cmds.connectionInfo(plug, sourceFromDestination=True) or ""
+
+
+def _upstream(src, kind, found, visited):
+    """Follow only regular static-weight Maya layer stacks, never constraints."""
+    if not src or src in visited:
+        return
+    visited.add(src)
+    name, attr = src.split(".", 1)
+    nt = cmds.nodeType(name)
+    if nt == kind:
+        if cmds.attributeQuery(_TAG, node=name, exists=True):
+            raise _Skip("already simplified on an active layer")
+        time_input = _incoming(name + ".input")
+        if time_input and cmds.nodeType(time_input.split(".")[0]) != "time":
+            raise _Skip("custom time input")
+        if kind == "animCurveTA" and cmds.getAttr(name + ".rotationInterpolation") > 2:
+            raise _Skip("quaternion interpolation")
+        if cmds.getAttr(name + ".nodeState") != 0:
+            raise _Skip("inactive input curve")
+        curve = _curve(name)
+        if curve.numKeys:
+            found.append(curve)
+        return
+    if not nt.startswith("animBlendNode") or not attr.startswith("output"):
+        raise _Skip("unsupported driver in layer stack")
+    suffix = attr[len("output"):]
+    for branch in "AB":
+        weight = name + ".weight" + branch
+        wsource = _incoming(weight)
+        if wsource:
+            owner = wsource.split(".")[0]
+            if cmds.nodeType(owner) != "animLayer":
+                raise _Skip("driven blend weight")
+            while owner:
+                if _incoming(owner + ".weight"):
+                    raise _Skip("animated layer weight")
+                owner = cmds.animLayer(owner, q=True, parent=True)
+        if abs(cmds.getAttr(weight)) > 1.e-12:
+            upstream = _incoming(name + ".input" + branch + suffix)
+            _upstream(upstream, kind, found, visited)
+
+
+def _identity_stack(visited):
+    # A single time curve passing through full-weight component layers can
+    # be read directly. This is common after baking onto an override layer.
+    for src in visited:
+        name = src.split(".", 1)[0]
+        kind = cmds.nodeType(name)
+        if kind.startswith("animCurve"):
+            continue
+        if kind not in ("animBlendNodeAdditive", "animBlendNodeAdditiveDL",
+                        "animBlendNodeAdditiveDA", "animBlendNodeAdditiveRotation"):
+            return False
+        if kind == "animBlendNodeAdditiveRotation" and cmds.getAttr(name + ".accumulationMode"):
+            return False
+        weights = (cmds.getAttr(name + ".weightA"), cmds.getAttr(name + ".weightB"))
+        if weights not in ((1.0, 0.0), (0.0, 1.0)):
+            return False
+    return True
+
+
+def _channels(nodes):
+    seen = set()
+    for node in nodes:
+        if cmds.nodeType(node) in {"animLayer", "time"}:
+            continue
+        pairs = cmds.listConnections(node, source=True, destination=False,
+                                     connections=True, plugs=True) or []
+        for dst, src in zip(pairs[::2], pairs[1::2]):
+            source_type = cmds.nodeType(src.split(".", 1)[0])
+            if not (source_type.startswith("animBlendNode") or
+                    source_type in ("animCurveTL", "animCurveTA", "animCurveTU")):
+                continue
+            attr = dst.split(".", 1)[1]
+            if attr not in _TRS and not INCLUDE_CUSTOM:
+                continue
+            plug = node + "." + attr
+            if plug in seen or not cmds.objExists(plug):
+                continue
+            seen.add(plug)
+            if cmds.getAttr(plug, lock=True) or not cmds.getAttr(plug, keyable=True):
+                continue
+            kind = _TYPES.get(cmds.getAttr(plug, type=True))
+            if kind and (attr in _TRS or not attr.startswith(("rotatePivot", "scalePivot"))):
+                yield plug, src, kind
+
+
+def _sample(plug, curve, grid):
+    if curve is not None:
+        evaluate = curve.evaluate
+        return array("d", (evaluate(om.MTime(x, _SEC)) for x in grid))
+    read = _plug(plug).asDouble
+    return array("d", (read(om.MDGContext(om.MTime(x, _SEC))) for x in grid))
+
+
+def _plan(plug, src, kind, tol, frame):
+    found, visited = [], set()
+    _upstream(src, kind, found, visited)
+    if not found:
+        raise _Skip("no active input")
+    direct = found[0] if cmds.nodeType(src.split(".")[0]) == kind else None
+    if direct is None and len(found) == 1 and _identity_stack(visited):
+        direct = found[0]
+    all_times = set()
+    breaks = set()
+    steps = {}
+    for f in found:
+        if direct is None and (f.preInfinityType != _F.kConstant or
+                               f.postInfinityType != _F.kConstant):
+            raise _Skip("non-constant infinity on layered input")
+        times = [f.input(i).asUnits(_SEC) for i in range(f.numKeys)]
+        all_times.update(times)
+        for i, t in enumerate(times):
+            if f.isBreakdown(i):
+                breaks.add(t)
+            if i+1 < len(times) and f.outTangentType(i) in _STEP:
+                if direct is None:
+                    raise _Skip("stepped layer blend")
+                steps[i] = f.outTangentType(i)
+    times = sorted(all_times)
+    count = len(times)
+    if count < 3:
+        raise _Skip("not dense")
+    # Keep keys around gaps, so sparse animation outside baked runs is safe.
+    dense = [times[k+1]-times[k] <= frame*1.01 for k in range(count-1)]
+    if not any(a and b for a, b in zip(dense, dense[1:])):
+        raise _Skip("not dense")
+    pinned = {bisect_left(times, t) for t in breaks}
+    # A real jump must keep its timing and stepped interpolation. Constant
+    # repetitions on either side can still be collapsed.
+    for i in steps:
+        if direct.value(i) != direct.value(i+1):
+            pinned.update((i, i+1))
+    for i, close in enumerate(dense):
+        if not close:
+            pinned.update((i, i+1))
+    weighted = bool(direct is not None and direct.isWeighted)
+    sub = 4 if direct is not None and not weighted else 8
+    grid = _grid(times, sub)
+    values = _sample(plug, direct, grid)
+    if not all(math.isfinite(v) for v in values):
+        raise _Skip("non-finite sample")
+    fit = _Fit(times, values, sub, tol, pinned, direct is not None)
+    spans = fit.reduce()
+    knots = [0] + [s.j for s in spans]
+    # Store Maya tangent vectors in seconds and internal output units.
+    # One-frame spans, including weighted handles, are copied verbatim.
+    slopes = [[None, None] for _ in knots]
+    for k, segment in enumerate(spans):
+        i, j, left, right = segment
+        if direct is not None and j == i+1:
+            out_tan = direct.getTangentXY(i, False)
+            in_tan = direct.getTangentXY(j, True)
+        else:
+            length = times[j]-times[i] if weighted else 1.0
+            out_tan = (length, length*left)
+            in_tan = (length, length*right)
+        slopes[k][1] = out_tan
+        slopes[k+1][0] = in_tan
+    if direct is not None:
+        slopes[0][0] = direct.getTangentXY(0, True)
+        slopes[-1][1] = direct.getTangentXY(count-1, False)
+        pre, post = direct.preInfinityType, direct.postInfinityType
+    else:
+        slopes[0][0], slopes[-1][1] = slopes[0][1], slopes[-1][0]
+        pre = post = _F.kConstant
+    return _Plan(plug, kind, times, values, sub, knots, slopes, pre, post,
+                 breaks, weighted, steps)
+
+
+def _parallel(pair):
+    (a, b), (c, d) = pair
+    return abs(a*d-b*c) <= 1.e-8*math.hypot(a, b)*math.hypot(c, d)
+
+
+def _write(plan, layer):
+    target = cmds.animLayer(layer, q=True, layeredPlug=plan.plug)
+    if isinstance(target, (list, tuple)):
+        target = target[0] if target else None
+    if not target or _incoming(target):
+        raise RuntimeError("Could not isolate layer input for " + plan.plug)
+    # Only populate freshly created nodes via the API. Creation and connection
+    # are undoable commands so undo / redo also carries the complete curve.
+    node = cmds.createNode(plan.kind, name=target.replace(".", "_"), skipSelect=True)
+    cmds.addAttr(node, longName=_TAG, attributeType="bool", defaultValue=True, hidden=True)
+    curve = _curve(node)
+    curve.setIsWeighted(plan.weighted)
+    curve.setPreInfinityType(plan.pre)
+    curve.setPostInfinityType(plan.post)
+    count = len(plan.knots)
+    times = om.MTimeArray([om.MTime(plan.times[i], _SEC) for i in plan.knots])
+    values = om.MDoubleArray([plan.values[i*plan.sub] for i in plan.knots])
+    fixed = om.MIntArray([_FIXED]*count)
+    outgoing = om.MIntArray([_FIXED]*count)
+    for k, i in enumerate(plan.knots[:-1]):
+        if i in plan.steps and plan.knots[k+1] == i+1:
+            outgoing[k] = int(plan.steps[i])
+    handles = [om.MDoubleArray([p[side][axis] for p in plan.slopes])
+               for side in (0, 1) for axis in (0, 1)]
+    locks = [_parallel(p) for p in plan.slopes]
+    curve.addKeysWithTangents(times, values, _FIXED, _FIXED, fixed, outgoing,
+                              handles[0], handles[1], handles[2], handles[3],
+                              locks, [False]*count, False)
+    for k, i in enumerate(plan.knots):
+        if outgoing[k] != _FIXED:
+            curve.setOutTangentType(k, outgoing[k])
+        if plan.times[i] in plan.breaks:
+            curve.setIsBreakdown(k, True)
+    if curve.numKeys != count:
+        raise RuntimeError("Maya changed the number of keys for " + plan.plug)
+    cmds.connectAttr(node + ".output", target)
+    return node
+
+
+def _verify(plan, layer, node, tol):
+    # Evaluate Maya's stored curve on the complete grid. Verify its plug,
+    # blend weights and representative values on the real rig separately.
+    target = cmds.animLayer(layer, q=True, findCurveForPlug=plan.plug) or []
+    if isinstance(target, str):
+        target = [target]
+    if node not in target:
+        raise RuntimeError("Curve is not on the new layer: " + plan.plug)
+    grid = _grid(plan.times, plan.sub)
+    actual = _sample(plan.plug, _curve(node), grid)
+    blend = _incoming(plan.plug).split(".", 1)[0]
+    if (not blend or not cmds.nodeType(blend).startswith("animBlendNode")
+            or abs(cmds.getAttr(blend + ".weightA")) > 1.e-9
+            or abs(cmds.getAttr(blend + ".weightB")-1.0) > 1.e-9):
+        raise RuntimeError("Layer is not overriding " + plan.plug)
+    # Avoid a costly evaluation of the entire rig for every subframe.
+    read = _plug(plan.plug).asDouble
+    for k in sorted({int((len(grid)-1)*i/8) for i in range(9)}):
+        v = read(om.MDGContext(om.MTime(grid[k], _SEC)))
+        if not math.isfinite(v) or abs(v-plan.values[k]) > tol+1.e-10:
+            raise RuntimeError("Layer evaluation failed on " + plan.plug)
+    errors = [a-b for a, b in zip(actual, plan.values)]
+    if not all(math.isfinite(d) for d in errors):
+        raise RuntimeError("Non-finite output on " + plan.plug)
+    peak = max(map(abs, errors))
+    if plan.sub == 4:
+        for i in range(0, len(errors)-1, 4):
+            peak = max(peak, _cubic_peak(errors[i], errors[i+1],
+                                         errors[i+3], errors[i+4]))
+    if peak > tol + 1.e-10:
+        raise RuntimeError("Tolerance exceeded on %s (%.5gx limit)" % (plan.plug, peak/tol))
+    return peak
+
+def _build(plans, tolerances):
+    previous = cmds.ls(type="animLayer") or []
+    undo = cmds.undoInfo(q=True, state=True)
+    if not undo:
+        cmds.undoInfo(stateWithoutFlush=True)
+    layer = None
+    peaks = {k: 0.0 for k in tolerances}
+    try:
+        cmds.undoInfo(openChunk=True, chunkName=_CHUNK)
+        try:
+            layer = cmds.animLayer(LAYER_NAME + "#", override=True,
+                                   passthrough=True, weight=1.0)
+            # By Component prevents an unrelated Euler axis being pinned.
+            cmds.setAttr(layer + ".rotationAccumulationMode", 0)
+            cmds.setAttr(layer + ".scaleAccumulationMode", 0)
+            cmds.animLayer(layer, edit=True, attribute=[p.plug for p in plans])
+            nodes = [_write(plan, layer) for plan in plans]
+            for plan, node in zip(plans, nodes):
+                error = _verify(plan, layer, node, tolerances[plan.kind])
+                peaks[plan.kind] = max(error, peaks[plan.kind])
+            # Make the result the editing target without locking any old layer.
+            for other in previous:
+                if cmds.animLayer(other, q=True, selected=True):
+                    cmds.animLayer(other, e=True, selected=False)
+                if cmds.animLayer(other, q=True, preferred=True):
+                    cmds.animLayer(other, e=True, preferred=False)
+            cmds.animLayer(layer, edit=True, selected=True, preferred=True)
+        finally:
+            cmds.undoInfo(closeChunk=True)
+    except BaseException:
+        if layer and cmds.undoInfo(q=True, undoName=True) == _CHUNK:
+            cmds.undo()
+        elif layer and cmds.objExists(layer):
+            cmds.delete(layer)
+        raise
+    finally:
+        if not undo:
+            cmds.undoInfo(stateWithoutFlush=False)
+    return layer, peaks
+
+
+def run():
+    """Simplify the selected baked motion once. Return the new layer name."""
+    t0 = time.perf_counter()
+    selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
+    if not selected:
+        cmds.warning("Mocap Simplify: select baked controls or joints first.")
+        return None
+    if any(cmds.animLayer(l, q=True, solo=True) for l in cmds.ls(type="animLayer") or []):
+        cmds.warning("Mocap Simplify: turn off animation layer Solo first.")
+        return None
+    tolerances = _tolerances()
+    frame = om.MTime(1.0, om.MTime.uiUnit()).asUnits(_SEC)
+    plans, skipped = [], Counter()
+    print("[Mocap Simplify] Reading selected channels...")
+    for plug, src, kind in _channels(selected):
+        try:
+            plans.append(_plan(plug, src, kind, tolerances[kind], frame))
+        except _Skip as exc:
+            reason = str(exc)
+            skipped[reason] += 1
+            if reason != "not dense" and skipped[reason] <= 2:
+                print("[Mocap Simplify] Skipped %s (%s)" % (plug, reason))
+    if skipped:
+        print("[Mocap Simplify] Skipped: " +
+              ", ".join("%s x%d" % (k, v) for k, v in sorted(skipped.items())))
+    if not plans:
+        cmds.warning("Mocap Simplify: no eligible baked channels. No layer created.")
+        return None
+    print("[Mocap Simplify] Writing and checking %s curves..." % len(plans))
+    layer, peaks = _build(plans, tolerances)
+    old = sum(len(p.times) for p in plans)
+    new = sum(len(p.knots) for p in plans)
+    print("[Mocap Simplify] %s | %d curves | %d -> %d keys (%.1f%% saved) | %.2fs"
+          % (layer, len(plans), old, new, 100.0*(old-new)/old, time.perf_counter()-t0))
+    print("[Mocap Simplify] Peak local errors per channel: %.6f deg | %.6f mm | %.7g unitless"
+          % (math.degrees(peaks["animCurveTA"]), 10*peaks["animCurveTL"],
+             peaks["animCurveTU"]))
+    return layer
+
+
+def onMayaDroppedPythonFile(*args, **kwargs):
+    return run()
+
+
+if __name__ == "__main__":
+    run()
+
